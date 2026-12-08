@@ -4388,6 +4388,7 @@ static void queue_set_hctx_shared(struct request_queue *q, bool shared)
 
 static void blk_mq_update_tag_set_shared(struct blk_mq_tag_set *set,
 					 bool shared)
+	__must_hold(&set->tag_list_lock)
 {
 	struct request_queue *q;
 	unsigned int memflags;
@@ -4402,6 +4403,7 @@ static void blk_mq_update_tag_set_shared(struct blk_mq_tag_set *set,
 }
 
 static void blk_mq_del_queue_tag_set(struct request_queue *q)
+	__must_hold(&q->tag_set->tag_list_lock)
 {
 	struct blk_mq_tag_set *set = q->tag_set;
 
@@ -4420,6 +4422,7 @@ static void blk_mq_del_queue_tag_set(struct request_queue *q)
 
 static void blk_mq_add_queue_tag_set(struct blk_mq_tag_set *set,
 				     struct request_queue *q)
+	__must_hold(&set->tag_list_lock)
 {
 	unsigned int i;
 
@@ -5038,9 +5041,15 @@ int blk_mq_alloc_tag_set(struct blk_mq_tag_set *set)
 		goto out_free_mq_map;
 
 	mutex_init(&set->tag_list_lock);
-	INIT_LIST_HEAD(&set->tag_list);
 	spin_lock_init(&set->quiesce_lock);
-	set->quiesce_depth = 0;
+	/*
+	 * Safe to init lock-guarded variables before those are published or
+	 * accessed.
+	 */
+	context_unsafe(
+		INIT_LIST_HEAD(&set->tag_list);
+		set->quiesce_depth = 0;
+	);
 
 	return 0;
 
@@ -5229,6 +5238,7 @@ static int blk_mq_elv_switch_none(struct request_queue *q,
 
 static void __blk_mq_update_nr_hw_queues(struct blk_mq_tag_set *set,
 							int nr_hw_queues)
+	__must_hold(&set->tag_list_lock)
 {
 	struct request_queue *q;
 	int prev_nr_hw_queues = set->nr_hw_queues;
