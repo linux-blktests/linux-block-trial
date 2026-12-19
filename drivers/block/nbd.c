@@ -1242,35 +1242,39 @@ static struct socket *nbd_get_socket(struct nbd_device *nbd, unsigned long fd,
 
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 static struct lock_class_key nbd_key[3];
-static struct lock_class_key nbd_slock_key[3];
 
 static void nbd_reclassify_socket(struct socket *sock)
 {
 	struct sock *sk = sock->sk;
-
-	if (!sock_allow_reclassification(sk))
-		return;
+	struct lock_class_key *key;
+	const char *name;
 
 	switch (sk->sk_family) {
 	case AF_INET:
-		sock_lock_init_class_and_name(sk, "slock-AF_INET-NBD",
-					      &nbd_slock_key[0],
-					      "sk_lock-AF_INET-NBD",
-					      &nbd_key[0]);
+		key = &nbd_key[0];
+		name = "sk_lock-AF_INET-NBD";
 		break;
 	case AF_INET6:
-		sock_lock_init_class_and_name(sk, "slock-AF_INET6-NBD",
-					      &nbd_slock_key[1],
-					      "sk_lock-AF_INET6-NBD",
-					      &nbd_key[1]);
+		key = &nbd_key[1];
+		name = "sk_lock-AF_INET6-NBD";
 		break;
 	case AF_UNIX:
-		sock_lock_init_class_and_name(sk, "slock-AF_UNIX-NBD",
-					      &nbd_slock_key[2],
-					      "sk_lock-AF_UNIX-NBD",
-					      &nbd_key[2]);
+		key = &nbd_key[2];
+		name = "sk_lock-AF_UNIX-NBD";
 		break;
+	default:
+		return;
 	}
+
+	/*
+	 * The socket is owned by user space and may already be in use, so
+	 * its spinlock must not be reinitialized and sock_allow_reclassification()
+	 * may fail at any instant.  Take the socket lock and reclassify the
+	 * held sk_lock instead, which lockdep explicitly supports.
+	 */
+	lock_sock(sk);
+	lock_set_class(&sk->sk_lock.dep_map, name, key, 0, _RET_IP_);
+	release_sock(sk);
 }
 #else
 static inline void nbd_reclassify_socket(struct socket *sock) {}
