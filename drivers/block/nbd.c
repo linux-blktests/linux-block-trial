@@ -77,6 +77,11 @@ struct link_dead_args {
 	int index;
 };
 
+struct sock_shutdown_args {
+	struct work_struct work;
+	struct socket *sock;
+};
+
 #define NBD_RT_TIMEDOUT			0
 #define NBD_RT_DISCONNECT_REQUESTED	1
 #define NBD_RT_DISCONNECTED		2
@@ -304,6 +309,16 @@ static int nbd_disconnected(struct nbd_config *config)
 		test_bit(NBD_RT_DISCONNECT_REQUESTED, &config->runtime_flags);
 }
 
+static void nbd_sock_shutdown_work(struct work_struct *work)
+{
+	struct sock_shutdown_args *args = container_of(work,
+					struct sock_shutdown_args, work);
+
+	kernel_sock_shutdown(args->sock, SHUT_RDWR);
+	fput(args->sock->file);
+	kfree(args);
+}
+
 static void nbd_mark_nsock_dead(struct nbd_device *nbd, struct nbd_sock *nsock,
 				int notify)
 {
@@ -317,7 +332,24 @@ static void nbd_mark_nsock_dead(struct nbd_device *nbd, struct nbd_sock *nsock,
 		}
 	}
 	if (!nsock->dead) {
-		kernel_sock_shutdown(nsock->sock, SHUT_RDWR);
+		struct sock_shutdown_args *args;
+
+		/*
+		 * Take the socket lock via inet_shutdown() only from a
+		 * workqueue: this path runs under tx_lock and other block
+		 * layer locks, and recording sk_lock -> cpu_hotplug_lock
+		 * (e.g. from a later setsockopt() on the same socket) with
+		 * those locks in the chain closes lockdep cycles.
+		 */
+		args = kmalloc_obj(struct sock_shutdown_args, GFP_NOIO);
+		if (args) {
+			args->sock = nsock->sock;
+			get_file(args->sock->file);
+			INIT_WORK(&args->work, nbd_sock_shutdown_work);
+			queue_work(system_percpu_wq, &args->work);
+		} else {
+			kernel_sock_shutdown(nsock->sock, SHUT_RDWR);
+		}
 		if (atomic_dec_return(&nbd->config->live_connections) == 0) {
 			if (test_and_clear_bit(NBD_RT_DISCONNECT_REQUESTED,
 					       &nbd->config->runtime_flags)) {
