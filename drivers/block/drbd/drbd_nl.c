@@ -2527,6 +2527,9 @@ int drbd_nl_chg_net_opts_doit(struct sk_buff *skb, struct genl_info *info)
 		connection->verify_tfm = crypto.verify_tfm;
 		crypto.verify_tfm = NULL;
 	}
+	/* Not installed while a resync or online verify is running */
+	crypto_free_shash(crypto.csums_tfm);
+	crypto_free_shash(crypto.verify_tfm);
 
 	crypto_free_shash(connection->integrity_tfm);
 	connection->integrity_tfm = crypto.integrity_tfm;
