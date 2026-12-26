@@ -3815,6 +3815,13 @@ static int rbd_request_lock(struct rbd_device *rbd_dev)
 				goto e_inval;
 			}
 
+			if (len < sizeof(u32)) {
+				rbd_warn(rbd_dev,
+					 "malformed ResponseMessage: v%u len %u",
+					 struct_v, len);
+				goto e_inval;
+			}
+
 			ret = ceph_decode_32(&p);
 		}
 	}
@@ -4437,6 +4444,18 @@ static void rbd_watch_cb(void *arg, u64 notify_id, u64 cookie,
 		if (ret) {
 			rbd_warn(rbd_dev, "failed to decode NotifyMessage: %d",
 				 ret);
+			return;
+		}
+
+		/*
+		 * struct_v 1 carries just the notify op, while struct_v 2+
+		 * also carries the client id.
+		 */
+		if (len < sizeof(notify_op) ||
+		    (struct_v >= 2 &&
+		     len < sizeof(notify_op) + 2 * sizeof(u64))) {
+			rbd_warn(rbd_dev, "malformed NotifyMessage: v%u len %u",
+				 struct_v, len);
 			return;
 		}
 
