@@ -77,6 +77,11 @@ struct link_dead_args {
 	int index;
 };
 
+struct sock_shutdown_args {
+	struct work_struct work;
+	struct socket *sock;
+};
+
 #define NBD_RT_TIMEDOUT			0
 #define NBD_RT_DISCONNECT_REQUESTED	1
 #define NBD_RT_DISCONNECTED		2
@@ -304,6 +309,16 @@ static int nbd_disconnected(struct nbd_config *config)
 		test_bit(NBD_RT_DISCONNECT_REQUESTED, &config->runtime_flags);
 }
 
+static void nbd_sock_shutdown_work(struct work_struct *work)
+{
+	struct sock_shutdown_args *args = container_of(work,
+					struct sock_shutdown_args, work);
+
+	kernel_sock_shutdown(args->sock, SHUT_RDWR);
+	fput(args->sock->file);
+	kfree(args);
+}
+
 static void nbd_mark_nsock_dead(struct nbd_device *nbd, struct nbd_sock *nsock,
 				int notify)
 {
@@ -317,7 +332,24 @@ static void nbd_mark_nsock_dead(struct nbd_device *nbd, struct nbd_sock *nsock,
 		}
 	}
 	if (!nsock->dead) {
-		kernel_sock_shutdown(nsock->sock, SHUT_RDWR);
+		struct sock_shutdown_args *args;
+
+		/*
+		 * Take the socket lock via inet_shutdown() only from a
+		 * workqueue: this path runs under tx_lock and other block
+		 * layer locks, and recording sk_lock -> cpu_hotplug_lock
+		 * (e.g. from a later setsockopt() on the same socket) with
+		 * those locks in the chain closes lockdep cycles.
+		 */
+		args = kmalloc_obj(struct sock_shutdown_args, GFP_NOIO);
+		if (args) {
+			args->sock = nsock->sock;
+			get_file(args->sock->file);
+			INIT_WORK(&args->work, nbd_sock_shutdown_work);
+			queue_work(system_percpu_wq, &args->work);
+		} else {
+			kernel_sock_shutdown(nsock->sock, SHUT_RDWR);
+		}
 		if (atomic_dec_return(&nbd->config->live_connections) == 0) {
 			if (test_and_clear_bit(NBD_RT_DISCONNECT_REQUESTED,
 					       &nbd->config->runtime_flags)) {
@@ -1242,35 +1274,39 @@ static struct socket *nbd_get_socket(struct nbd_device *nbd, unsigned long fd,
 
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 static struct lock_class_key nbd_key[3];
-static struct lock_class_key nbd_slock_key[3];
 
 static void nbd_reclassify_socket(struct socket *sock)
 {
 	struct sock *sk = sock->sk;
-
-	if (!sock_allow_reclassification(sk))
-		return;
+	struct lock_class_key *key;
+	const char *name;
 
 	switch (sk->sk_family) {
 	case AF_INET:
-		sock_lock_init_class_and_name(sk, "slock-AF_INET-NBD",
-					      &nbd_slock_key[0],
-					      "sk_lock-AF_INET-NBD",
-					      &nbd_key[0]);
+		key = &nbd_key[0];
+		name = "sk_lock-AF_INET-NBD";
 		break;
 	case AF_INET6:
-		sock_lock_init_class_and_name(sk, "slock-AF_INET6-NBD",
-					      &nbd_slock_key[1],
-					      "sk_lock-AF_INET6-NBD",
-					      &nbd_key[1]);
+		key = &nbd_key[1];
+		name = "sk_lock-AF_INET6-NBD";
 		break;
 	case AF_UNIX:
-		sock_lock_init_class_and_name(sk, "slock-AF_UNIX-NBD",
-					      &nbd_slock_key[2],
-					      "sk_lock-AF_UNIX-NBD",
-					      &nbd_key[2]);
+		key = &nbd_key[2];
+		name = "sk_lock-AF_UNIX-NBD";
 		break;
+	default:
+		return;
 	}
+
+	/*
+	 * The socket is owned by user space and may already be in use, so
+	 * its spinlock must not be reinitialized and sock_allow_reclassification()
+	 * may fail at any instant.  Take the socket lock and reclassify the
+	 * held sk_lock instead, which lockdep explicitly supports.
+	 */
+	lock_sock(sk);
+	lock_set_class(&sk->sk_lock.dep_map, name, key, 0, _RET_IP_);
+	release_sock(sk);
 }
 #else
 static inline void nbd_reclassify_socket(struct socket *sock) {}
