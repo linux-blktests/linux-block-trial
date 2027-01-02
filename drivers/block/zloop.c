@@ -17,7 +17,6 @@
 #include <linux/mutex.h>
 #include <linux/parser.h>
 #include <linux/seq_file.h>
-#include <linux/xattr.h>
 #include <linux/delay.h>
 
 /*
@@ -136,10 +135,10 @@ struct zloop_zone {
 	enum blk_zone_cond	cond;
 	sector_t		start;
 	sector_t		wp;
+	atomic_t		nr_writes;	/* only used with a limit */
+	loff_t			flushed_size;
 	unsigned int		wr_se_id;
 	unsigned int		rd_se_id;
-
-	gfp_t			old_gfp_mask;
 };
 
 struct zloop_device {
@@ -189,6 +188,7 @@ struct zloop_cmd {
 	sector_t		sector;
 	sector_t		nr_sectors;
 	long			ret;
+	struct zloop_zone	*busy_zone;
 	struct kiocb		iocb;
 	struct bio_vec		*bvec;
 };
@@ -203,44 +203,32 @@ static unsigned int rq_zone_no(struct request *rq)
 	return blk_rq_pos(rq) >> zlo->zone_shift;
 }
 
-/*
- * Open an already open zone. This is mostly a no-op, except for the imp open ->
- * exp open condition change that may happen. We also move a zone at the tail of
- * the list of open zones so that if we need to
- * implicitly close one open zone, we can do so in LRU order.
- */
-static inline void zloop_lru_rotate_open_zone(struct zloop_device *zlo,
-					      struct zloop_zone *zone)
-{
-	if (zlo->max_open_zones) {
-		spin_lock(&zlo->open_zones_lock);
-		list_move_tail(&zone->open_zone_entry,
-			       &zlo->open_zones_lru_list);
-		spin_unlock(&zlo->open_zones_lock);
-	}
-}
-
 static inline void zloop_lru_remove_open_zone(struct zloop_device *zlo,
 					      struct zloop_zone *zone)
 {
+	/* Without a limit, open zones are not tracked. */
+	if (!zlo->max_open_zones)
+		return;
+
+	spin_lock(&zlo->open_zones_lock);
 	if (zone->cond == BLK_ZONE_COND_IMP_OPEN ||
 	    zone->cond == BLK_ZONE_COND_EXP_OPEN) {
-		spin_lock(&zlo->open_zones_lock);
 		list_del_init(&zone->open_zone_entry);
 		zlo->nr_open_zones--;
-		spin_unlock(&zlo->open_zones_lock);
 	}
+	spin_unlock(&zlo->open_zones_lock);
 }
 
 static inline bool zloop_can_open_zone(struct zloop_device *zlo)
 {
-	return !zlo->max_open_zones || zlo->nr_open_zones < zlo->max_open_zones;
+	return zlo->nr_open_zones < zlo->max_open_zones;
 }
 
 /*
  * If we have reached the maximum open zones limit, attempt to close an
  * implicitly open zone (if we have any) so that we can implicitly open another
- * zone without exceeding the maximum number of open zones.
+ * zone without exceeding the maximum number of open zones. A zone with writes
+ * that are not completed yet cannot be closed.
  */
 static bool zloop_close_imp_open_zone(struct zloop_device *zlo)
 {
@@ -252,7 +240,8 @@ static bool zloop_close_imp_open_zone(struct zloop_device *zlo)
 		return true;
 
 	list_for_each_entry(zone, &zlo->open_zones_lru_list, open_zone_entry) {
-		if (zone->cond == BLK_ZONE_COND_IMP_OPEN) {
+		if (zone->cond == BLK_ZONE_COND_IMP_OPEN &&
+		    !atomic_read(&zone->nr_writes)) {
 			zone->cond = BLK_ZONE_COND_CLOSED;
 			list_del_init(&zone->open_zone_entry);
 			zlo->nr_open_zones--;
@@ -263,60 +252,85 @@ static bool zloop_close_imp_open_zone(struct zloop_device *zlo)
 	return false;
 }
 
-static bool zloop_open_closed_or_empty_zone(struct zloop_device *zlo,
-					    struct zloop_zone *zone,
-					    bool explicit)
+/*
+ * Set the condition of a zone that can be opened, or that is open already.
+ */
+static bool zloop_set_zone_open(struct zloop_zone *zone, bool explicit)
 {
-	spin_lock(&zlo->open_zones_lock);
-
-	if (explicit) {
-		/*
-		 * Explicit open: we cannot allow this if we have reached the
-		 * maximum open zones limit.
-		 */
-		if (!zloop_can_open_zone(zlo))
-			goto fail;
-		zone->cond = BLK_ZONE_COND_EXP_OPEN;
-	} else {
-		/*
-		 * Implicit open case: if we have reached the maximum open zones
-		 * limit, try to close an implicitly open zone first.
-		 */
-		if (!zloop_close_imp_open_zone(zlo))
-			goto fail;
-		zone->cond = BLK_ZONE_COND_IMP_OPEN;
+	switch (zone->cond) {
+	case BLK_ZONE_COND_EXP_OPEN:
+		return true;
+	case BLK_ZONE_COND_IMP_OPEN:
+	case BLK_ZONE_COND_EMPTY:
+	case BLK_ZONE_COND_CLOSED:
+		zone->cond = explicit ? BLK_ZONE_COND_EXP_OPEN :
+					BLK_ZONE_COND_IMP_OPEN;
+		return true;
+	default:
+		return false;
 	}
-
-	zlo->nr_open_zones++;
-	list_add_tail(&zone->open_zone_entry,
-		      &zlo->open_zones_lru_list);
-
-	spin_unlock(&zlo->open_zones_lock);
-
-	return true;
-
-fail:
-	spin_unlock(&zlo->open_zones_lock);
-
-	return false;
 }
 
 static bool zloop_do_open_zone(struct zloop_device *zlo,
 			       struct zloop_zone *zone, bool explicit)
 {
+	bool ret = false;
+
+	if (!zlo->max_open_zones)
+		return zloop_set_zone_open(zone, explicit);
+
+	/*
+	 * Opening another zone may implicitly close this one with only
+	 * open_zones_lock held. So check the zone condition with this lock
+	 * held.
+	 */
+	spin_lock(&zlo->open_zones_lock);
+
 	switch (zone->cond) {
 	case BLK_ZONE_COND_IMP_OPEN:
 	case BLK_ZONE_COND_EXP_OPEN:
-		if (explicit)
-			zone->cond = BLK_ZONE_COND_EXP_OPEN;
-		zloop_lru_rotate_open_zone(zlo, zone);
-		return true;
+		/*
+		 * Move the zone to the tail of the list, so that zones are
+		 * implicitly closed in LRU order.
+		 */
+		list_move_tail(&zone->open_zone_entry,
+			       &zlo->open_zones_lru_list);
+		break;
 	case BLK_ZONE_COND_EMPTY:
 	case BLK_ZONE_COND_CLOSED:
-		return zloop_open_closed_or_empty_zone(zlo, zone, explicit);
+		/*
+		 * An explicit open fails if the maximum open zones limit is
+		 * reached. For an implicit open, try to close an implicitly
+		 * open zone first.
+		 */
+		if (explicit) {
+			if (!zloop_can_open_zone(zlo))
+				goto unlock;
+		} else {
+			if (!zloop_close_imp_open_zone(zlo))
+				goto unlock;
+		}
+		zlo->nr_open_zones++;
+		list_add_tail(&zone->open_zone_entry,
+			      &zlo->open_zones_lru_list);
+		break;
 	default:
-		return false;
+		goto unlock;
 	}
+
+	ret = zloop_set_zone_open(zone, explicit);
+
+	/*
+	 * An implicit open is always for a write. Count it before releasing the
+	 * lock, so that the zone stays open until the write completes.
+	 */
+	if (!explicit)
+		atomic_inc(&zone->nr_writes);
+
+unlock:
+	spin_unlock(&zlo->open_zones_lock);
+
+	return ret;
 }
 
 static void zloop_set_zone_cond(struct zloop_device *zlo,
@@ -327,10 +341,12 @@ static void zloop_set_zone_cond(struct zloop_device *zlo,
 
 	zloop_lru_remove_open_zone(zlo, zone);
 	zone->cond = cond;
-	if (cond == BLK_ZONE_COND_EMPTY)
+	if (cond == BLK_ZONE_COND_EMPTY) {
 		zone->wp = zone->start;
-	else
+		zone->flushed_size = 0;
+	} else {
 		zone->wp = ULLONG_MAX;
+	}
 }
 
 static inline void zloop_set_zone_full(struct zloop_device *zlo,
@@ -406,12 +422,14 @@ static int zloop_update_seq_zone(struct zloop_device *zlo, unsigned int zone_no)
 	if (file_sectors > zlo->zone_capacity) {
 		pr_err("zloop%u: Zone %u file too large (%llu sectors > %llu)\n",
 		       zlo->id, zone_no, file_sectors, zlo->zone_capacity);
+		set_bit(ZLOOP_ZONE_SEQ_ERROR, &zone->flags);
 		return -EINVAL;
 	}
 
 	if (!IS_ALIGNED(stat.size, zlo->block_size)) {
 		pr_err("zloop%u: Zone %u file size (%llu) not aligned to block size %u\n",
 		       zlo->id, zone_no, stat.size, zlo->block_size);
+		set_bit(ZLOOP_ZONE_SEQ_ERROR, &zone->flags);
 		return -EINVAL;
 	}
 
@@ -580,6 +598,7 @@ static int zloop_reset_all_zones(struct zloop_device *zlo)
 static int zloop_finish_zone(struct zloop_device *zlo, unsigned int zone_no)
 {
 	struct zloop_zone *zone = &zlo->zones[zone_no];
+	loff_t size;
 	int ret = 0;
 
 	if (test_bit(ZLOOP_ZONE_CONV, &zone->flags))
@@ -592,12 +611,13 @@ static int zloop_finish_zone(struct zloop_device *zlo, unsigned int zone_no)
 		goto unlock;
 	}
 
-	if (!test_bit(ZLOOP_ZONE_SEQ_ERROR, &zone->flags) &&
-	    zone->cond == BLK_ZONE_COND_FULL)
-		goto unlock;
-
-	if (vfs_truncate(&zone->file->f_path,
-			 zlo->zone_capacity << SECTOR_SHIFT)) {
+	/*
+	 * Do not rely on the zone condition: the last write of a full zone may
+	 * have failed.
+	 */
+	size = zlo->zone_capacity << SECTOR_SHIFT;
+	if (i_size_read(file_inode(zone->file)) != size &&
+	    vfs_truncate(&zone->file->f_path, size)) {
 		set_bit(ZLOOP_ZONE_SEQ_ERROR, &zone->flags);
 		ret = -EIO;
 		goto unlock;
@@ -605,6 +625,8 @@ static int zloop_finish_zone(struct zloop_device *zlo, unsigned int zone_no)
 
 	spin_lock(&zone->wp_lock);
 	zloop_set_zone_full(zlo, zone);
+	/* The zone condition is not cached, so the zone must stay full. */
+	zone->flushed_size = size;
 	clear_bit(ZLOOP_ZONE_SEQ_ERROR, &zone->flags);
 	spin_unlock(&zone->wp_lock);
 
@@ -629,6 +651,10 @@ static void zloop_put_cmd(struct zloop_cmd *cmd)
 static void zloop_rw_complete(struct kiocb *iocb, long ret)
 {
 	struct zloop_cmd *cmd = container_of(iocb, struct zloop_cmd, iocb);
+
+	/* From now on, the zone can be implicitly closed. */
+	if (cmd->busy_zone)
+		atomic_dec(&cmd->busy_zone->nr_writes);
 
 	kiocb_end_write_iter(iocb);
 	cmd->ret = ret;
@@ -768,6 +794,8 @@ static int zloop_seq_write_prep(struct zloop_cmd *cmd)
 		ret = -EIO;
 		goto out_unlock;
 	}
+	if (zlo->max_open_zones)
+		cmd->busy_zone = zone;
 
 	/*
 	 * Advance the write pointer. If the write fails, the write pointer
@@ -797,6 +825,7 @@ static void zloop_rw(struct zloop_cmd *cmd)
 	cmd->sector = blk_rq_pos(rq);
 	cmd->nr_sectors = nr_sectors;
 	cmd->ret = 0;
+	cmd->busy_zone = NULL;
 
 	if (WARN_ON_ONCE(is_append && !zlo->zone_append))
 		goto out;
@@ -847,44 +876,12 @@ out:
 	zloop_put_cmd(cmd);
 }
 
-static inline bool zloop_zone_is_active(struct zloop_zone *zone)
+static void zloop_record_flushed_size(struct zloop_zone *zone)
 {
-	switch (zone->cond) {
-	case BLK_ZONE_COND_EXP_OPEN:
-	case BLK_ZONE_COND_IMP_OPEN:
-	case BLK_ZONE_COND_CLOSED:
-		return true;
-	default:
-		return false;
-	}
-}
-
-static int zloop_record_safe_wps(struct zloop_device *zlo)
-{
-	unsigned int i;
-	int ret;
-
-	for (i = 0; i < zlo->nr_zones; i++) {
-		struct zloop_zone *zone = &zlo->zones[i];
-		struct file *file = zone->file;
-
-		if (!zloop_zone_is_active(zone))
-			continue;
-		ret = mnt_want_write_file(file);
-		if (!ret) {
-			ret = vfs_setxattr(file_mnt_idmap(file),
-					file_dentry(file), "user.zloop.wp",
-					&zone->wp, sizeof(zone->wp), 0);
-			mnt_drop_write_file(file);
-		}
-		if (ret) {
-			pr_err("%pg: failed to record write pointer (%d)\n",
-				zlo->disk->part0, ret);
-			return ret;
-		}
-	}
-
-	return 0;
+	/* Do not use the write pointer: it is too high after a failed write. */
+	spin_lock(&zone->wp_lock);
+	zone->flushed_size = i_size_read(file_inode(zone->file));
+	spin_unlock(&zone->wp_lock);
 }
 
 /*
@@ -893,12 +890,12 @@ static int zloop_record_safe_wps(struct zloop_device *zlo)
 static int zloop_flush(struct zloop_device *zlo)
 {
 	struct super_block *sb = file_inode(zlo->data_dir)->i_sb;
+	unsigned int i;
 	int ret;
 
 	if (zlo->discard_write_cache) {
-		ret = zloop_record_safe_wps(zlo);
-		if (ret)
-			return ret;
+		for (i = zlo->nr_conv_zones; i < zlo->nr_zones; i++)
+			zloop_record_flushed_size(&zlo->zones[i]);
 	}
 
 	down_read(&sb->s_umount);
@@ -1544,8 +1541,6 @@ static void zloop_free_disk(struct gendisk *disk)
 	for (i = 0; i < zlo->nr_zones; i++) {
 		struct zloop_zone *zone = &zlo->zones[i];
 
-		mapping_set_gfp_mask(zone->file->f_mapping,
-				zone->old_gfp_mask);
 		fput(zone->file);
 	}
 
@@ -1644,6 +1639,7 @@ static int zloop_init_zone(struct zloop_device *zlo, struct zloop_options *opts,
 	mutex_init(&zone->lock);
 	INIT_LIST_HEAD(&zone->open_zone_entry);
 	spin_lock_init(&zone->wp_lock);
+	atomic_set(&zone->nr_writes, 0);
 	zone->start = (sector_t)zone_no << zlo->zone_shift;
 
 	/* If we are emulating storage elements, assign one to the zone. */
@@ -1730,6 +1726,9 @@ static int zloop_init_zone(struct zloop_device *zlo, struct zloop_options *opts,
 		mutex_unlock(&zone->lock);
 		if (ret)
 			goto out_fput;
+
+		/* Data already in the file is not in the write cache. */
+		zloop_record_flushed_size(zone);
 	}
 
 	return 0;
@@ -2093,35 +2092,17 @@ static void zloop_forget_cache(struct zloop_device *zlo)
 
 	pr_info("%pg: discarding volatile write cache\n", zlo->disk->part0);
 
-	for (i = 0; i < zlo->nr_zones; i++) {
+	for (i = zlo->nr_conv_zones; i < zlo->nr_zones; i++) {
 		struct zloop_zone *zone = &zlo->zones[i];
 		struct file *file = zone->file;
-		sector_t old_wp;
 
-		if (!zloop_zone_is_active(zone))
+		if (i_size_read(file_inode(file)) <= zone->flushed_size)
 			continue;
 
-		ret = vfs_getxattr(file_mnt_idmap(file), file_dentry(file),
-				"user.zloop.wp", &old_wp, sizeof(old_wp));
-		if (ret == -ENODATA) {
-			old_wp = 0;
-		} else if (ret != sizeof(old_wp)) {
-			pr_err("%pg: failed to retrieve write pointer (%d)\n",
-				zlo->disk->part0, ret);
-			continue;
-		}
-
-		if (old_wp > zone->wp)
-			continue;
-		/*
-		 * This should not happen, if we recored a full zone, it can't
-		 * be active.
-		 */
-		if (WARN_ON_ONCE(old_wp == ULLONG_MAX))
-			continue;
-
-		vfs_truncate(&file->f_path,
-			(old_wp - zone->start) << SECTOR_SHIFT);
+		ret = vfs_truncate(&file->f_path, zone->flushed_size);
+		if (ret)
+			pr_err("%pg: failed to truncate zone %u file (%d)\n",
+			       zlo->disk->part0, i, ret);
 	}
 }
 
