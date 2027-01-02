@@ -12,25 +12,36 @@
 #define BB_OFFSET_MASK	(0x7FFFFFFFFFFFFE00ULL)
 #define BB_ACK_MASK	(0x8000000000000000ULL)
 #define BB_MAX_LEN	512
+#define BB_MAX_OFFSET	(BB_OFFSET_MASK >> 9)
 #define BB_OFFSET(x)	(((x) & BB_OFFSET_MASK) >> 9)
 #define BB_LEN(x)	(((x) & BB_LEN_MASK) + 1)
 #define BB_ACK(x)	(!!((x) & BB_ACK_MASK))
 #define BB_END(x)	(BB_OFFSET(x) + BB_LEN(x))
 #define BB_MAKE(a, l, ack) (((a)<<9) | ((l)-1) | ((u64)(!!(ack)) << 63))
 
-/* Bad block numbers are stored sorted in a single page.
- * 64bits is used for each block or extent.
- * 54 bits are sector number, 9 bits are extent size,
- * 1 bit is an 'acknowledged' flag.
+/*
+ * The badblocks table stores bad block ranges in a single page,
+ * sorted by starting block number. Each 64-bit record contains:
+ *  - 54 bits for the starting block number.
+ *  - 9 bits for the block count minus one (1 to 512 blocks).
+ *  - 1 bit for the acknowledgment flag.
+ *
+ * The badblocks block size is defined by bb->shift. When bb->shift
+ * is zero, one block is one sector. When bb->shift is positive,
+ * each block spans 1ULL << bb->shift sectors.
+ *
+ * To change the block size of a live table, hold the write seqlock
+ * and check that the table is empty. Changing the shift would give
+ * existing records a different meaning.
  */
 #define MAX_BADBLOCKS	(PAGE_SIZE/8)
 
 struct badblocks {
 	struct device *dev;	/* set by devm_init_badblocks */
 	int count;		/* count of bad blocks */
-	int unacked_exist;	/* there probably are unacknowledged
-				 * bad blocks.  This is only cleared
-				 * when a read discovers none
+	int unacked_exist;	/* There may be unacknowledged bad
+				 * blocks. Updated under the write
+				 * seqlock.
 				 */
 	int shift;		/* shift from sectors to block size
 				 * a -ve shift means badblocks are
@@ -43,9 +54,9 @@ struct badblocks {
 };
 
 struct badblocks_context {
-	sector_t	start;
-	sector_t	len;
-	int		ack;
+	sector_t	start;	/* Starting block number */
+	sector_t	len;	/* Actual number of blocks */
+	int		ack;	/* Acknowledgment state */
 };
 
 int badblocks_check(struct badblocks *bb, sector_t s, sector_t sectors,

@@ -2450,10 +2450,10 @@ static void narrow_write_error(struct r1bio *r1_bio, int i)
 	 * We currently own a reference on the rdev.
 	 */
 
-	int block_sectors = rdev_bb_block_sectors(rdev);
+	sector_t block_sectors = rdev_bb_block_sectors(rdev);
 	sector_t sector;
-	int sectors;
-	int sect_to_write = r1_bio->sectors;
+	sector_t sectors;
+	sector_t sect_to_write = r1_bio->sectors;
 
 	sector = r1_bio->sector;
 	sectors = ((sector + block_sectors)
@@ -2726,7 +2726,7 @@ static sector_t raid1_sync_request(struct mddev *mddev, sector_t sector_nr,
 	sector_t sync_blocks;
 	bool still_degraded = false;
 	int good_sectors = RESYNC_SECTORS;
-	int min_bad = 0; /* number of sectors that are bad in all devices */
+	sector_t min_bad = 0; /* number of sectors that are bad in all devices */
 	int idx = sector_to_idx(sector_nr);
 	int page_idx = 0;
 
@@ -2876,6 +2876,12 @@ static sector_t raid1_sync_request(struct mddev *mddev, sector_t sector_nr,
 	if (disk < 0)
 		disk = wonly;
 	r1_bio->read_disk = disk;
+
+	if (min_bad > 0) {
+		sector_t limit = min(max_sector, mddev->resync_max);
+
+		min_bad = min(min_bad, limit - sector_nr);
+	}
 
 	if (read_targets == 0 && min_bad > 0) {
 		/* These sectors are bad on all InSync devices, so we

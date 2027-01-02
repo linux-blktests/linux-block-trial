@@ -2,19 +2,28 @@
 /*
  * Bad block management
  *
- * - Heavily based on MD badblocks code from Neil Brown
- *
  * Copyright (c) 2015, Intel Corporation.
+ * Copyright (c) 2025-2026, Coly Li <colyli@fygo.io>
+ *
+ * Originally based on the MD badblocks implementation by Neil Brown.
+ * Generalized into a common badblocks library by Vishal Verma in 2015.
+ *
+ * The badblocks range-handling algorithms were largely rewritten
+ * by Coly Li in 2023 and further improved in 2025 and 2026.
  */
 
 #include <linux/badblocks.h>
+#include <linux/bits.h>
+#include <linux/log2.h>
 #include <linux/seqlock.h>
 #include <linux/device.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/stddef.h>
 #include <linux/types.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 
 /*
  * The purpose of badblocks set/clear is to manage bad blocks ranges which are
@@ -546,8 +555,8 @@ static bool can_merge_front(struct badblocks *bb, int prev,
 
 /*
  * Do forward merge for range indicated by 'bad' and the bad range
- * (from bad table) indexed by 'prev'. The return value is sectors
- * merged from bad->len.
+ * (from bad table) indexed by 'prev'. The return value is the
+ * number of blocks processed from bad->len.
  */
 static int front_merge(struct badblocks *bb, int prev, struct badblocks_context *bad)
 {
@@ -787,10 +796,18 @@ static int insert_at(struct badblocks *bb, int at, struct badblocks_context *bad
 		memmove(p + at + 1, p + at, (bb->count - at) * 8);
 	p[at] = BB_MAKE(bad->start, len, bad->ack);
 
+	if (!bad->ack && !bb->unacked_exist)
+		bb->unacked_exist = 1;
+
 	return len;
 }
 
-static void badblocks_update_acked(struct badblocks *bb)
+/*
+ * If bb->unacked_exist is set, scan the badblocks table. If no
+ * unacknowledged bad block record remains anymore, clear
+ * bb->unacked_exist. Callers must hold bb->lock for writing.
+ */
+static void badblocks_update_unacked(struct badblocks *bb)
 {
 	bool unacked = false;
 	u64 *p = bb->page;
@@ -811,8 +828,10 @@ static void badblocks_update_acked(struct badblocks *bb)
 }
 
 /*
- * Return 'true' if the range indicated by 'bad' is exactly backward
- * overlapped with the bad range (from bad table) indexed by 'behind'.
+ * Merge the records at prev and prev + 1 if their ranges are
+ * adjacent, their acknowledgment states are the same and their
+ * combined length does not exceed BB_MAX_LEN. Return true if
+ * the records were merged.
  */
 static bool try_adjacent_combine(struct badblocks *bb, int prev)
 {
@@ -828,11 +847,22 @@ static bool try_adjacent_combine(struct badblocks *bb, int prev)
 
 		if ((prev + 2) < bb->count)
 			memmove(p + prev + 1, p + prev + 2,
-				(bb->count -  (prev + 2)) * 8);
+				(bb->count - prev - 2) * sizeof(*p));
 		bb->count--;
 		return true;
 	}
 	return false;
+}
+
+
+static bool badblocks_shift_valid(const struct badblocks *bb)
+{
+	/*
+	 * A table entry length is at most BB_MAX_LEN blocks. Converting
+	 * that length to sectors must not overflow sector_t.
+	 */
+	return (bb->shift >= 0 &&
+		bb->shift < (BITS_PER_TYPE(sector_t) - ilog2(BB_MAX_LEN)));
 }
 
 /* Do exact work to set bad block range into the bad block table */
@@ -843,33 +873,52 @@ static bool _badblocks_set(struct badblocks *bb, sector_t s, sector_t sectors,
 	struct badblocks_context bad;
 	int prev = -1, hint = -1;
 	unsigned long flags;
+	sector_t bb_start, bb_length;
+	sector_t end;
 	u64 *p;
-
-	if (bb->shift < 0)
-		/* badblocks are disabled */
-		return false;
 
 	if (sectors == 0)
 		/* Invalid sectors number */
 		return false;
 
-	if (bb->shift) {
-		/* round the start down, and the end up */
-		sector_t next = s + sectors;
-
-		rounddown(s, 1 << bb->shift);
-		roundup(next, 1 << bb->shift);
-		sectors = next - s;
-	}
+	if (check_add_overflow(s, sectors, &end))
+		return false;
 
 	write_seqlock_irqsave(&bb->lock, flags);
+	if (!badblocks_shift_valid(bb)) {
+		write_sequnlock_irqrestore(&bb->lock, flags);
+		return false;
+	}
+
+	/*
+	 * Convert the requested sector range to block units according
+	 * to the badblocks block size. Include every block touched by
+	 * the requested range.
+	 */
+	bb_start = s >> bb->shift;
+	bb_length = ((end - 1) >> bb->shift) - bb_start + 1;
+
+	/*
+	 * Check the last block, not just the first. Clearing part of
+	 * the range can leave the last block as the start of a record,
+	 * and the starting block number must fit in 54 bits.
+	 *
+	 * Also check that the exclusive end of the rounded block
+	 * range fits in sector_t. Otherwise the recorded range
+	 * cannot be cleared by badblocks_clear().
+	 */
+	if (bb_start + bb_length - 1 > BB_MAX_OFFSET ||
+	    check_shl_overflow(bb_start + bb_length, bb->shift, &end)) {
+		write_sequnlock_irqrestore(&bb->lock, flags);
+		return false;
+	}
 
 	bad.ack = acknowledged;
 	p = bb->page;
 
 re_insert:
-	bad.start = s;
-	bad.len = sectors;
+	bad.start = bb_start;
+	bad.len = bb_length;
 	len = 0;
 
 	if (badblocks_full(bb))
@@ -896,18 +945,32 @@ re_insert:
 		goto update_sectors;
 	}
 
-	/* in case p[prev-1] can be merged with p[prev] */
+	/*
+	 * Increment 'added' only when the recorded bad ranges or
+	 * their acknowledgment states change. Merging existing
+	 * records alone does not change the recorded bad ranges.
+	 */
 	if (can_combine_front(bb, prev, &bad)) {
 		front_combine(bb, prev);
 		bb->count--;
-		added++;
 		hint = prev;
 		goto update_sectors;
 	}
 
 	if (can_merge_front(bb, prev, &bad)) {
+		u64 old = p[prev];
+
 		len = front_merge(bb, prev, &bad);
-		added++;
+		/*
+		 * If the request starts in p[prev] and has the same ACK
+		 * state, front_merge() returns the number of overlapping
+		 * blocks without modifying p[prev]. In this case, avoid
+		 * incrementing 'added'. Otherwise, bb->changed may be
+		 * unnecessarily set even when the entire request is
+		 * already covered by existing bad block records.
+		 */
+		if (p[prev] != old)
+			added++;
 		hint = prev;
 		goto update_sectors;
 	}
@@ -919,8 +982,8 @@ re_insert:
 			if (extra > 0)
 				goto out;
 
-			len = min_t(sector_t,
-				    BB_END(p[prev]) - s, sectors);
+			len = min_t(sector_t, BB_END(p[prev]) - bb_start,
+				    bb_length);
 			hint = prev;
 			goto update_sectors;
 		}
@@ -950,10 +1013,10 @@ re_insert:
 	hint = ++prev;
 
 update_sectors:
-	s += len;
-	sectors -= len;
+	bb_start += len;
+	bb_length -= len;
 
-	if (sectors > 0)
+	if (bb_length > 0)
 		goto re_insert;
 
 	/*
@@ -967,20 +1030,18 @@ out:
 	if (added) {
 		set_changed(bb);
 
-		if (!acknowledged)
-			bb->unacked_exist = 1;
-		else
-			badblocks_update_acked(bb);
+		if (acknowledged)
+			badblocks_update_unacked(bb);
 	}
 
 	write_sequnlock_irqrestore(&bb->lock, flags);
 
-	return sectors == 0;
+	return bb_length == 0;
 }
 
 /*
  * Clear the bad block range from bad block table which is front overlapped
- * with the clearing range. The return value is how many sectors from an
+ * with the clearing range. The return value is how many blocks from an
  * already set bad block range are cleared. If the whole bad block range is
  * covered by the clearing range and fully cleared, 'delete' is set as 1 for
  * the caller to reduce bb->count.
@@ -1050,44 +1111,75 @@ static bool _badblocks_clear(struct badblocks *bb, sector_t s, sector_t sectors)
 {
 	struct badblocks_context bad;
 	int prev = -1, hint = -1;
+	unsigned long flags;
+	sector_t bb_start, bb_end, bb_length;
+	sector_t end;
 	sector_t len = 0;
 	int cleared = 0;
 	u64 *p;
-
-	if (bb->shift < 0)
-		/* badblocks are disabled */
-		return false;
 
 	if (sectors == 0)
 		/* Invalid sectors number */
 		return false;
 
-	if (bb->shift) {
-		sector_t target;
+	if (check_add_overflow(s, sectors, &end))
+		return false;
 
-		/* When clearing we round the start up and the end down.
-		 * This should not matter as the shift should align with
-		 * the block size and no rounding should ever be needed.
-		 * However it is better the think a block is bad when it
-		 * isn't than to think a block is not bad when it is.
-		 */
-		target = s + sectors;
-		roundup(s, 1 << bb->shift);
-		rounddown(target, 1 << bb->shift);
-		sectors = target - s;
+	write_seqlock_irqsave(&bb->lock, flags);
+	if (!badblocks_shift_valid(bb)) {
+		/* badblocks are disabled */
+		write_sequnlock_irqrestore(&bb->lock, flags);
+		return false;
 	}
 
-	write_seqlock_irq(&bb->lock);
+	/*
+	 * The badblocks table can only clear whole blocks. Round the
+	 * start up and the exclusive end down when converting the
+	 * sector range to block units. Otherwise, clearing a partially
+	 * covered block could make bad sectors outside the requested
+	 * range appear good.
+	 */
+	bb_start = s ? ((s - 1) >> bb->shift) + 1 : 0;
+	bb_end = end >> bb->shift;
+
+	/*
+	 * If the clearing range covers no complete block, the following
+	 * two cases are possible.
+	 * (Assume bb->shift is 3 in both examples)
+	 *
+	 * 1) The converted bb_end < bb_start
+	 *	Sector:     0 1 2 3 4 5 6 7 | 8 9 10 11 12 13 14 15
+	 *	Badblock:  [       0       ] [          1          ]
+	 *	Clear:         [=======]
+	 *		bb_start = ((2 - 1) >> 3) + 1 = 1;
+	 *		bb_end = (2 + 4) >> 3 = 0;
+	 * 2) The converted bb_end == bb_start
+	 *	Sector:     0 1 2 3 4 5 6 7 | 8 9 10 11 12 13 14 15
+	 *	Badblock:  [       0       ] [          1          ]
+	 *	Clear:             [==================]
+	 *		bb_start = ((4 - 1) >> 3) + 1 = 1;
+	 *		bb_end = (4 + 8) >> 3 = 1;
+	 *
+	 * In both cases there is no complete block to clear. Return
+	 * true before calculating bb_length to avoid unsigned
+	 * underflow when bb_end < bb_start.
+	 */
+	if (bb_end <= bb_start) {
+		write_sequnlock_irqrestore(&bb->lock, flags);
+		return true;
+	}
+
+	bb_length = bb_end - bb_start;
 
 	bad.ack = true;
 	p = bb->page;
 
 re_clear:
-	bad.start = s;
-	bad.len = sectors;
+	bad.start = bb_start;
+	bad.len = bb_length;
 
 	if (badblocks_empty(bb)) {
-		len = sectors;
+		len = bb_length;
 		cleared++;
 		goto update_sectors;
 	}
@@ -1098,10 +1190,10 @@ re_clear:
 	/* Start before all badblocks */
 	if (prev < 0) {
 		if (overlap_behind(bb, &bad, 0)) {
-			len = BB_OFFSET(p[0]) - s;
+			len = BB_OFFSET(p[0]) - bb_start;
 			hint = 0;
 		} else {
-			len = sectors;
+			len = bb_length;
 		}
 		/*
 		 * Both situations are to clear non-bad range,
@@ -1113,15 +1205,15 @@ re_clear:
 
 	/* Start after all badblocks */
 	if ((prev + 1) >= bb->count && !overlap_front(bb, prev, &bad)) {
-		len = sectors;
+		len = bb_length;
 		cleared++;
 		goto update_sectors;
 	}
 
 	/* Clear will split a bad record but the table is full */
 	if (badblocks_full(bb) && (BB_OFFSET(p[prev]) < bad.start) &&
-	    (BB_END(p[prev]) > (bad.start + sectors))) {
-		len = sectors;
+	    (BB_END(p[prev]) > (bad.start + bad.len))) {
+		len = bb_length;
 		goto update_sectors;
 	}
 
@@ -1132,16 +1224,18 @@ re_clear:
 			if ((bb->count + 1) <= MAX_BADBLOCKS) {
 				len = front_splitting_clear(bb, prev, &bad);
 				bb->count += 1;
+				set_changed(bb);
 				cleared++;
 			} else {
 				/* No space to split, give up */
-				len = sectors;
+				len = bb_length;
 			}
 		} else {
 			int deleted = 0;
 
 			len = front_clear(bb, prev, &bad, &deleted);
 			bb->count -= deleted;
+			set_changed(bb);
 			cleared++;
 			hint = prev;
 		}
@@ -1159,23 +1253,21 @@ re_clear:
 	}
 
 	/* Not cover any badblocks range in the table */
-	len = sectors;
+	len = bb_length;
 	/* Clear non-bad range should be treated as successful */
 	cleared++;
 
 update_sectors:
-	s += len;
-	sectors -= len;
+	bb_start += len;
+	bb_length -= len;
 
-	if (sectors > 0)
+	if (bb_length > 0)
 		goto re_clear;
 
-	if (cleared) {
-		badblocks_update_acked(bb);
-		set_changed(bb);
-	}
+	if (cleared)
+		badblocks_update_unacked(bb);
 
-	write_sequnlock_irq(&bb->lock);
+	write_sequnlock_irqrestore(&bb->lock, flags);
 
 	if (!cleared)
 		return false;
@@ -1184,8 +1276,9 @@ update_sectors:
 }
 
 /* Do the exact work to check bad blocks range from the bad block table */
-static int _badblocks_check(struct badblocks *bb, sector_t s, sector_t sectors,
-			    sector_t *first_bad, sector_t *bad_sectors)
+static int _badblocks_check(struct badblocks *bb, sector_t bb_start,
+			    sector_t bb_length,
+			    sector_t *first_bad, sector_t *bad_blocks)
 {
 	int prev = -1, hint = -1, set = 0;
 	struct badblocks_context bad;
@@ -1196,11 +1289,11 @@ static int _badblocks_check(struct badblocks *bb, sector_t s, sector_t sectors,
 	int rv;
 
 re_check:
-	bad.start = s;
-	bad.len = sectors;
+	bad.start = bb_start;
+	bad.len = bb_length;
 
 	if (badblocks_empty(bb)) {
-		len = sectors;
+		len = bb_length;
 		goto update_sectors;
 	}
 
@@ -1209,7 +1302,7 @@ re_check:
 	/* start after all badblocks */
 	if ((prev >= 0) &&
 	    ((prev + 1) >= bb->count) && !overlap_front(bb, prev, &bad)) {
-		len = sectors;
+		len = bb_length;
 		goto update_sectors;
 	}
 
@@ -1220,14 +1313,14 @@ re_check:
 		else
 			unacked_badblocks++;
 
-		if (BB_END(p[prev]) >= (s + sectors))
-			len = sectors;
+		if (BB_END(p[prev]) >= (bb_start + bb_length))
+			len = bb_length;
 		else
-			len = BB_END(p[prev]) - s;
+			len = BB_END(p[prev]) - bb_start;
 
 		if (set == 0) {
 			*first_bad = BB_OFFSET(p[prev]);
-			*bad_sectors = BB_LEN(p[prev]);
+			*bad_blocks = BB_LEN(p[prev]);
 			set = 1;
 		}
 		goto update_sectors;
@@ -1241,16 +1334,16 @@ re_check:
 	}
 
 	/* not cover any badblocks range in the table */
-	len = sectors;
+	len = bb_length;
 
 update_sectors:
 	/* This situation should never happen */
-	WARN_ON(sectors < len);
+	WARN_ON(bb_length < len);
 
-	s += len;
-	sectors -= len;
+	bb_start += len;
+	bb_length -= len;
 
-	if (sectors > 0)
+	if (bb_length > 0)
 		goto re_check;
 
 	if (unacked_badblocks > 0)
@@ -1268,22 +1361,20 @@ update_sectors:
  * @bb:		the badblocks structure that holds all badblock information
  * @s:		sector (start) at which to check for badblocks
  * @sectors:	number of sectors to check for badblocks
- * @first_bad:	pointer to store location of the first badblock
- * @bad_sectors: pointer to store number of badblocks after @first_bad
+ * @first_bad:	pointer to store the first bad range's start sector
+ * @bad_sectors: pointer to store the length of that range in sectors
  *
  * We can record which blocks on each device are 'bad' and so just
  * fail those blocks, or that stripe, rather than the whole device.
- * Entries in the bad-block table are 64bits wide.  This comprises:
- * Length of bad-range, in sectors: 0-511 for lengths 1-512
- * Start of bad-range, sector offset, 54 bits (allows 8 exbibytes)
- *  A 'shift' can be set so that larger blocks are tracked and
- *  consequently larger devices can be covered.
- * 'Acknowledged' flag - 1 bit. - the most significant bit.
+ *
+ * The caller specifies the range to check in sectors and receives the
+ * first overlapping bad range in sectors. The badblocks table uses
+ * blocks of 1ULL << bb->shift sectors.
  *
  * Locking of the bad-block table uses a seqlock so badblocks_check
  * might need to retry if it is very unlucky.
- * We will sometimes want to check for bad blocks in a bi_end_io function,
- * so we use the write_seqlock_irq variant.
+ * Since badblocks_check() may be called from a bi_end_io function,
+ * writers must disable local interrupts while holding the seqlock.
  *
  * When looking for a bad block we specify a range and want to
  * know if any block in the range is bad.  So we binary-search
@@ -1292,33 +1383,75 @@ update_sectors:
  * then see if it ends after the given start.
  *
  * Return:
- *  0: there are no known bad blocks in the range
- *  1: there are known bad block which are all acknowledged
- * -1: there are bad blocks which have not yet been acknowledged in metadata.
- * plus the start/length of the first bad section we overlap.
+ *  0: No known bad blocks overlap the requested range, the input
+ *     is invalid, or the lookup result cannot be represented in
+ *     sectors.
+ *  1: All overlapping bad blocks are acknowledged.
+ * -1: At least one overlapping bad block is unacknowledged.
+ *
+ * If the return value is nonzero, @first_bad and @bad_sectors
+ * contain the starting sector and length of the first overlapping
+ * bad range. Otherwise, both output parameters remain unchanged.
  */
 int badblocks_check(struct badblocks *bb, sector_t s, sector_t sectors,
 			sector_t *first_bad, sector_t *bad_sectors)
 {
+	sector_t bb_start, bb_length;
+	sector_t end;
 	unsigned int seq;
 	int rv;
 
-	WARN_ON(bb->shift < 0 || sectors == 0);
+	if (WARN_ON(sectors == 0))
+		return 0;
 
-	if (bb->shift > 0) {
-		/* round the start down, and the end up */
-		sector_t target = s + sectors;
-
-		rounddown(s, 1 << bb->shift);
-		roundup(target, 1 << bb->shift);
-		sectors = target - s;
-	}
+	if (check_add_overflow(s, sectors, &end))
+		return 0;
 
 retry:
 	seq = read_seqbegin(&bb->lock);
-	rv = _badblocks_check(bb, s, sectors, first_bad, bad_sectors);
+	if (!badblocks_shift_valid(bb)) {
+		if (read_seqretry(&bb->lock, seq))
+			goto retry;
+		WARN(1, "badblocks_check: invalid shift\n");
+		return 0;
+	}
+
+	/*
+	 * Convert the sector range to badblock block size units.
+	 * Round the start down to the first badblock block size boundary
+	 * and round the length from that boundary up to include every
+	 * badblock block touched by the original sector range.
+	 */
+	bb_start = s >> bb->shift;
+	bb_length = ((end - 1) >> bb->shift) - bb_start + 1;
+
+	rv = _badblocks_check(bb, bb_start, bb_length,
+			      &bb_start, &bb_length);
+	/*
+	 * _badblocks_check() takes the requested range by value, so reuse
+	 * bb_start and bb_length for the first overlapping bad range.
+	 * On retry, we recompute the requested range from s and sectors.
+	 */
+	if (rv) {
+		/*
+		 * Convert under the seqlock so the table walk and the
+		 * sector conversion use the same bb->shift. Reject
+		 * wrapped results so callers never observe a zero or
+		 * truncated length. Keep the converted values in locals
+		 * until the snapshot is validated.
+		 */
+		if (check_shl_overflow(bb_start, bb->shift, &bb_start) ||
+		    check_shl_overflow(bb_length, bb->shift, &bb_length))
+			rv = 0;
+	}
+
 	if (read_seqretry(&bb->lock, seq))
 		goto retry;
+
+	if (rv) {
+		*first_bad = bb_start;
+		*bad_sectors = bb_length;
+	}
 
 	return rv;
 }
@@ -1336,9 +1469,11 @@ EXPORT_SYMBOL_GPL(badblocks_check);
  * decide how best to handle it.
  *
  * Return:
- *  true: success
- *  false: failed to set badblocks (out of space). Parital setting will be
- *  treated as failure.
+ *  true: The entire request was processed successfully.
+ *  false: Badblocks are disabled, the shift is invalid, the
+ *         requested range is invalid or cannot be represented
+ *         in the table, or the table has insufficient space.
+ *         A partially processed request is treated as failure.
  */
 bool badblocks_set(struct badblocks *bb, sector_t s, sector_t sectors,
 		   int acknowledged)
@@ -1348,18 +1483,22 @@ bool badblocks_set(struct badblocks *bb, sector_t s, sector_t sectors,
 EXPORT_SYMBOL_GPL(badblocks_set);
 
 /**
- * badblocks_clear() - Remove a range of bad blocks to the table.
+ * badblocks_clear() - Remove a range of bad blocks from the table.
  * @bb:		the badblocks structure that holds all badblock information
- * @s:		first sector to mark as bad
- * @sectors:	number of sectors to mark as bad
+ * @s:		first sector to clear
+ * @sectors:	number of sectors to clear
  *
- * This may involve extending the table if we spilt a region,
- * but it must not fail.  So if the table becomes full, we just
- * drop the remove request.
+ * Only clear blocks fully covered by the requested sector range.
+ * Clearing part of an existing record may require an additional
+ * table entry to split the record into two.
  *
  * Return:
- *  true: success
- *  false: failed to clear badblocks
+ *  true: The request was processed successfully, including when
+ *        there are no bad blocks to clear or the requested range
+ *        covers no complete block.
+ *  false: Badblocks are disabled, the shift is invalid, the
+ *         requested sector range is invalid, or the table has
+ *         insufficient space to split an existing record.
  */
 bool badblocks_clear(struct badblocks *bb, sector_t s, sector_t sectors)
 {
@@ -1371,36 +1510,75 @@ EXPORT_SYMBOL_GPL(badblocks_clear);
  * ack_all_badblocks() - Acknowledge all bad blocks in a list.
  * @bb:		the badblocks structure that holds all badblock information
  *
- * This only succeeds if ->changed is clear.  It is used by
- * in-kernel metadata updates
+ * This only succeeds if ->changed is clear. Callers that maintain
+ * persistent metadata can use this function after committing the
+ * badblocks table to persistent storage.
  */
 void ack_all_badblocks(struct badblocks *bb)
 {
+	unsigned long flags;
+
 	if (bb->page == NULL || bb->changed)
 		/* no point even trying */
 		return;
-	write_seqlock_irq(&bb->lock);
+	write_seqlock_irqsave(&bb->lock, flags);
 
 	if (bb->changed == 0 && bb->unacked_exist) {
 		u64 *p = bb->page;
-		int i;
+		u64 start = 0;
+		int src, dst = 0;
+		int len = 0;
 
-		for (i = 0; i < bb->count ; i++) {
-			if (!BB_ACK(p[i])) {
-				sector_t start = BB_OFFSET(p[i]);
-				int len = BB_LEN(p[i]);
+		/*
+		 * Since all records will be acknowledged, records covering
+		 * adjacent ranges can be merged regardless of their original
+		 * ACK states. During compaction, the ACK flag of each resulting
+		 * record is set by BB_MAKE(start, len, 1).
+		 *
+		 * Compact the badblocks table in place. Since dst never
+		 * overtakes src, writing a merged record back to the table
+		 * cannot overwrite any unread record.
+		 */
+		for (src = 0; src < bb->count; src++) {
+			u64 next = BB_OFFSET(p[src]);
+			int next_len = BB_LEN(p[src]);
 
-				p[i] = BB_MAKE(start, len, 1);
+			/*
+			 * Merge adjacent records if their combined length
+			 * does not exceed BB_MAX_LEN.
+			 */
+			if (len && start + len == next &&
+			    len + next_len <= BB_MAX_LEN) {
+				len += next_len;
+				continue;
 			}
+
+			if (len)
+				p[dst++] = BB_MAKE(start, len, 1);
+			start = next;
+			len = next_len;
 		}
 
-		for (i = 0; i < bb->count ; i++)
-			while (try_adjacent_combine(bb, i))
-				;
+		/*
+		 * If the badblocks table is not empty, 'start' and 'len'
+		 * still describe the last accumulated range when the loop
+		 * ends. This range may cover one or more original records.
+		 *
+		 * Write the last range back to the badblocks table as a
+		 * single record with its ACK flag set.
+		 */
+		if (len)
+			p[dst++] = BB_MAKE(start, len, 1);
 
+		/*
+		 * Records at and beyond dst are ignored once
+		 * bb->count is updated, so there is no need to
+		 * clear them.
+		 */
+		bb->count = dst;
 		bb->unacked_exist = 0;
 	}
-	write_sequnlock_irq(&bb->lock);
+	write_sequnlock_irqrestore(&bb->lock, flags);
 }
 EXPORT_SYMBOL_GPL(ack_all_badblocks);
 
@@ -1420,18 +1598,21 @@ ssize_t badblocks_show(struct badblocks *bb, char *page, int unack)
 	u64 *p = bb->page;
 	unsigned seq;
 
-	if (bb->shift < 0)
-		return 0;
-
 retry:
 	seq = read_seqbegin(&bb->lock);
+	if (!badblocks_shift_valid(bb)) {
+		if (read_seqretry(&bb->lock, seq))
+			goto retry;
+		return 0;
+	}
 
 	len = 0;
 	i = 0;
 
-	while (len < PAGE_SIZE && i < bb->count) {
-		sector_t s = BB_OFFSET(p[i]);
-		unsigned int length = BB_LEN(p[i]);
+	while (len < (PAGE_SIZE - 1) && i < bb->count) {
+		sector_t bb_start = BB_OFFSET(p[i]);
+		sector_t bb_length = BB_LEN(p[i]);
+		sector_t start_sect, len_sect;
 		int ack = BB_ACK(p[i]);
 
 		i++;
@@ -1439,12 +1620,25 @@ retry:
 		if (unack && ack)
 			continue;
 
-		len += snprintf(page+len, PAGE_SIZE-len, "%llu %u\n",
-				(unsigned long long)s << bb->shift,
-				length << bb->shift);
+		/*
+		 * Skip records whose sector offset or length would wrap
+		 * when converting from blocks.
+		 */
+		if (check_shl_overflow(bb_start, bb->shift, &start_sect) ||
+		    check_shl_overflow(bb_length, bb->shift, &len_sect)) {
+			if (read_seqretry(&bb->lock, seq))
+				goto retry;
+
+			pr_err("%s: corrupt record: bb_start=%llu, bb_length=%llu\n",
+			       __func__, (unsigned long long)bb_start,
+			       (unsigned long long)bb_length);
+			continue;
+		}
+
+		len += scnprintf(page + len, PAGE_SIZE - len, "%llu %llu\n",
+				 (unsigned long long)start_sect,
+				 (unsigned long long)len_sect);
 	}
-	if (unack && len == 0)
-		bb->unacked_exist = 0;
 
 	if (read_seqretry(&bb->lock, seq))
 		goto retry;
@@ -1467,21 +1661,37 @@ ssize_t badblocks_store(struct badblocks *bb, const char *page, size_t len,
 			int unack)
 {
 	unsigned long long sector;
-	int length;
+	sector_t length;
+	unsigned long long end;
 	char newline;
+	int fields;
 
-	switch (sscanf(page, "%llu %d%c", &sector, &length, &newline)) {
+	fields = sscanf(page, "%llu %llu%c", &sector, &length, &newline);
+	switch (fields) {
 	case 3:
 		if (newline != '\n')
 			return -EINVAL;
 		fallthrough;
 	case 2:
-		if (length <= 0)
+		/*
+		 * sscanf() stores ULLONG_MAX when %llu overflows.
+		 * Reject it here because adding it to a starting
+		 * sector of zero does not overflow.
+		 */
+		if (length == 0 || length > (ULLONG_MAX - 1))
 			return -EINVAL;
 		break;
 	default:
 		return -EINVAL;
 	}
+
+	/*
+	 * Reject ranges that overflow sector_t before calling
+	 * badblocks_set(). Otherwise an overflowing request returns
+	 * false from badblocks_set() and is reported as -ENOSPC.
+	 */
+	if (check_add_overflow(sector, (unsigned long long)length, &end))
+		return -EINVAL;
 
 	if (!badblocks_set(bb, sector, length, !unack))
 		return -ENOSPC;
@@ -1493,8 +1703,8 @@ EXPORT_SYMBOL_GPL(badblocks_store);
 static int __badblocks_init(struct device *dev, struct badblocks *bb,
 		int enable)
 {
+	memset(bb, 0, sizeof(*bb));
 	bb->dev = dev;
-	bb->count = 0;
 	if (enable)
 		bb->shift = 0;
 	else
