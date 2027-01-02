@@ -149,12 +149,12 @@ static inline bool iov_iter_is_discard(const struct iov_iter *i)
 
 static inline bool iov_iter_is_bvecq(const struct iov_iter *i)
 {
-	return iov_iter_type(i) == ITER_BVECQ;
+	return IS_ENABLED(CONFIG_ITER_BVECQ) && iov_iter_type(i) == ITER_BVECQ;
 }
 
 static inline bool iov_iter_is_xarray(const struct iov_iter *i)
 {
-	return iov_iter_type(i) == ITER_XARRAY;
+	return IS_ENABLED(CONFIG_ITER_XARRAY) && iov_iter_type(i) == ITER_XARRAY;
 }
 
 static inline bool iov_iter_is_dmabuf_map(const struct iov_iter *i)

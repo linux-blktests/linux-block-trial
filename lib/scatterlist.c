@@ -1267,6 +1267,7 @@ static ssize_t extract_kvec_to_sg(struct iov_iter *iter,
 	return ret;
 }
 
+#ifdef CONFIG_ITER_BVECQ
 /*
  * Extract up to sg_max folios from an BVECQ-type iterator and add them to
  * the scatterlist.  The pages are not pinned.
@@ -1329,7 +1330,9 @@ static ssize_t extract_bvecq_to_sg(struct iov_iter *iter,
 	iter->count -= ret;
 	return ret;
 }
+#endif /* CONFIG_ITER_BVECQ */
 
+#ifdef CONFIG_ITER_XARRAY
 /*
  * Extract up to sg_max folios from an XARRAY-type iterator and add them to
  * the scatterlist.  The pages are not pinned.
@@ -1379,6 +1382,7 @@ static ssize_t extract_xarray_to_sg(struct iov_iter *iter,
 		iov_iter_advance(iter, ret);
 	return ret;
 }
+#endif /* CONFIG_ITER_XARRAY */
 
 /**
  * extract_iter_to_sg - Extract pages from an iterator and add to an sglist
@@ -1426,12 +1430,16 @@ ssize_t extract_iter_to_sg(struct iov_iter *iter, size_t maxsize,
 	case ITER_KVEC:
 		return extract_kvec_to_sg(iter, maxsize, sgtable, sg_max,
 					  extraction_flags);
+#ifdef CONFIG_ITER_BVECQ
 	case ITER_BVECQ:
 		return extract_bvecq_to_sg(iter, maxsize, sgtable, sg_max,
 					   extraction_flags);
+#endif
+#ifdef CONFIG_ITER_XARRAY
 	case ITER_XARRAY:
 		return extract_xarray_to_sg(iter, maxsize, sgtable, sg_max,
 					    extraction_flags);
+#endif
 	default:
 		pr_err("%s(%u) unsupported\n", __func__, iov_iter_type(iter));
 		WARN_ON_ONCE(1);
