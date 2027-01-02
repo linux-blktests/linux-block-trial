@@ -306,20 +306,6 @@ static bool bvec_split_segs(const struct queue_limits *lim,
 	return len > 0 || bv->bv_len > max_len;
 }
 
-static unsigned int bio_split_alignment(struct bio *bio,
-		const struct queue_limits *lim)
-{
-	if (op_is_write(bio_op(bio)) && lim->zone_write_granularity)
-		return lim->zone_write_granularity;
-	return lim->logical_block_size;
-}
-
-static inline unsigned int bvec_seg_gap(struct bio_vec *bvprv,
-					struct bio_vec *bv)
-{
-	return bv->bv_offset | (bvprv->bv_offset + bvprv->bv_len);
-}
-
 static inline int bio_split_io_at_dmabuf(struct bio *bio,
 		const struct queue_limits *lim, unsigned *segs,
 		unsigned max_bytes, unsigned len_align_mask,
@@ -350,6 +336,8 @@ static inline int bio_split_io_at_dmabuf(struct bio *bio,
 	 */
 	max_segs_bytes = (u64)lim->max_segments << seg_shift;
 	bytes = min_t(u64, bytes, max_segs_bytes - offset);
+	if (!bytes)
+		return -EINVAL;
 	if (bytes != bio->bi_iter.bi_size)
 		return bytes;
 	return 0;
@@ -381,6 +369,9 @@ int bio_split_io_at(struct bio *bio, const struct queue_limits *lim,
 		start_align_mask |= (bc->bc_key->crypto_cfg.data_unit_size - 1);
 		len_align_mask |= (bc->bc_key->crypto_cfg.data_unit_size - 1);
 	}
+
+	max_bytes = min(max_bytes,
+			bio_integrity_max_split_bytes(bio, max_bytes));
 
 	if (op_is_dmabuf(bio->bi_opf)) {
 		int ret;
@@ -617,8 +608,7 @@ static inline int ll_new_hw_segment(struct request *req, struct bio *bio,
 	 */
 	req->nr_phys_segments += nr_phys_segs;
 	if (bio_integrity(bio))
-		req->nr_integrity_segments += blk_rq_count_integrity_sg(req->q,
-									bio);
+		req->nr_integrity_segments += bio_integrity(bio)->bip_nr_segs;
 	return 1;
 
 no_merge:
